@@ -1,0 +1,4 @@
+{
+  "build": {"builder": "RAILPACK"},
+  "deploy": {"startCommand": "python price_bot_sa.py", "restartPolicyType": "ON_FAILURE"}
+}
