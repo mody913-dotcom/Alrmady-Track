@@ -37,7 +37,8 @@ OFFERS_WELCOME = """✨ أهلًا بيكم في Alrmady Track Deals!
 
 🛍️ القناة للخلاصة، والبوت لطلباتك انت."""
 STORES = {"noon.com": ("noon", "نون السعودية"), "jarir.com": ("jarir", "جرير")}
-UA = {"User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/131.0 Mobile Safari/537.36",
+UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+      "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
       "Accept-Language": "ar-SA,ar;q=0.9,en;q=0.8"}
 _backoff = {}  # store -> until timestamp, تراجع عند الحجب بلا تجاوز حماية
 
@@ -61,6 +62,12 @@ def store_of(url):
         if host == d or host.endswith("." + d):
             return v
     return None
+
+
+def clean_url(url):
+    """تنظيف رابط المشاركة لرابط منتج نظيف: بلا معاملات تتبع أو مشاركة."""
+    p = urlparse(url)
+    return urlunparse(p._replace(query="", fragment=""))
 
 
 def buy_link(store, url):
@@ -106,6 +113,21 @@ def parse_product(html_text, url):
     avail = str(offer.get("availability", ""))
     available = 1 if "InStock" in avail else 0 if "OutOfStock" in avail else 1
     seller = (offer.get("seller") or {}).get("name") if isinstance(offer.get("seller"), dict) else None
+    if price is None or not title:
+        # بيانات نون المدمجة في الصفحة نفسها، قراءة مشروعة لما يعرضه المتصفح
+        nd = soup.find("script", id="__NEXT_DATA__")
+        if nd and nd.string:
+            try: blob = nd.string
+            except Exception: blob = ""
+            if price is None:
+                m = re.search(r'"(?:sale_price|price)"\s*:\s*([\d.]+)', blob)
+                price = _num(m.group(1)) if m else None
+            if not title:
+                m = re.search(r'"(?:name|title)"\s*:\s*"([^"]{5,200})"', blob)
+                title = m.group(1) if m else title
+            if not image:
+                m = re.search(r'"(?:image|image_url)"\s*:\s*"(https?://[^"]+)"', blob)
+                image = m.group(1) if m else image
     qty = offer.get("inventoryLevel")
     qty = qty.get("value") if isinstance(qty, dict) else qty
     low_stock = 1 if (isinstance(qty,(int,float)) and qty<=2) or "LimitedAvailability" in avail else 0
@@ -117,11 +139,15 @@ async def fetch(url):
     store, _ = store_of(url)
     if time.time() < _backoff.get(store, 0):
         raise RuntimeError(f"{store} مهدأ بعد حجب سابق")
+    url = clean_url(url)
     async with httpx.AsyncClient(headers=UA, timeout=25, follow_redirects=True) as cl:
         r = await cl.get(url)
     if r.status_code in (403, 429):
-        _backoff[store] = time.time() + 3600  # تهدئة ساعة، بلا تجاوز حماية
-        raise RuntimeError(f"المتجر رد {r.status_code}، تهدئة ساعة")
+        wait = 3600
+        ra = r.headers.get("Retry-After", "")
+        if ra.isdigit(): wait = max(60, min(int(ra), 86400))
+        _backoff[store] = time.time() + wait  # تهدئة تحترم المتجر، بلا تجاوز حماية
+        raise RuntimeError(f"المتجر رد {r.status_code}، تهدئة {wait//60} دقيقة")
     r.raise_for_status()
     return parse_product(r.text, url)
 
@@ -231,7 +257,7 @@ async def on_link(u: Update, ctx):
     m = re.search(r"https?://\S+", u.message.text or "")
     if not m:
         await u.message.reply_text("ابعت رابط منتج نون أو جرير."); return
-    url = m.group().rstrip(").,")
+    url = clean_url(m.group().rstrip(").,"))
     st = store_of(url)
     if not st:
         await u.message.reply_text("المتجر ده مش مدعوم دلوقتي. المدعوم: نون وجرير."); return
