@@ -4,16 +4,14 @@
 المنتجات المتتبعة فعلًا بكارت مصمم، وبوابة قنوات راعية ونجوم لرفع الحد.
 العمولات مؤجلة: روابطها من البيئة فقط وتُفعَّل لاحقًا، بلا أسرار في الملف.
 """
-import asyncio, csv, html, io, json, os, re, sqlite3, sys, time
+import asyncio, csv, html, io, json, os, re, sqlite3, time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse, quote_plus, urljoin
 
 import httpx
 from bs4 import BeautifulSoup
-import webapp
-from telegram import (InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice, Update,
-                      MenuButtonWebApp, WebAppInfo)
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice, Update
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, PreCheckoutQueryHandler, filters)
 
@@ -31,6 +29,11 @@ AFFILIATE = {"noon": os.environ.get("NOON_AFFILIATE_PARAM", ""),   # مؤجل: �
              "amazon": os.environ.get("AMAZON_AFFILIATE_PARAM", "")}  # مثال tag=xxxx-21
 BOT_USERNAME = os.environ.get("BOT_USERNAME", "").lstrip("@")  # لزر «تتبع العرض» في القناة
 DEALS_CACHE_HOURS = max(1, int(os.environ.get("DEALS_CACHE_HOURS", "6")))
+# فحص دوري للأقسام بنفس نظام بوت المعدات: مسح آلي وكارت عند الجديد فقط
+DEALS_SCAN_HOURS = max(1, int(os.environ.get("DEALS_SCAN_HOURS", "6")))
+DEALS_MIN_DISCOUNT = float(os.environ.get("DEALS_MIN_DISCOUNT", "30"))
+DEALS_SCAN_CAP = max(1, int(os.environ.get("DEALS_SCAN_CAP", "3")))
+DEALS_TO_CHANNEL = os.environ.get("DEALS_TO_CHANNEL", "") == "1"  # افتراضيًا للمالك فقط، لا إغراق للقناة
 SPONSOR_CHANNELS = [c.strip() for c in os.environ.get("SPONSOR_CHANNELS", "").split(",") if c.strip()]  # @channel,...
 STARS_PRICE = int(os.environ.get("STARS_PRICE", "100"))  # نجوم لرفع الحد
 NOON_FEED_URL = os.environ.get("NOON_FEED_URL", "")  # فيد رسمي من حساب عمولة محمود (Admitad مثلًا)، لا يُكتب في الملف
@@ -50,7 +53,7 @@ STORES = {"noon.com": ("noon", "نون السعودية"), "jarir.com": ("jarir"
 STORE_NAMES = {v[0]: v[1] for v in STORES.values()}
 # أقسام العروض: صفحة قسم نون إن وُجدت، وكلمة بحث احتياطية للمتجرين
 CATEGORIES = {
-    "electronics": ("📱 إلكترونيات وجوالات", "electronics-and-mobiles", "سماعات"),
+    "electronics": ("📱 إلكترونيات وجوالات", "electronics-and-mobiles", "سماعات وشواحن وجوال"),
     "home": ("🏠 منزل ومطبخ", "home-and-kitchen", "أجهزة منزلية ومطبخ"),
     "fashion": ("👕 أزياء", "fashion", "أحذية وملابس"),
     "beauty": ("💄 جمال وعطور", "beauty-and-health", "عطور وعناية"),
@@ -131,7 +134,8 @@ def db():
     CREATE TABLE IF NOT EXISTS deals_cache(category TEXT, store TEXT, url TEXT, title TEXT, price REAL,
       old_price REAL, image TEXT, seller TEXT, available INTEGER, at TEXT, PRIMARY KEY(category,url));
     CREATE TABLE IF NOT EXISTS feed_deals(category TEXT, store TEXT, url TEXT, title TEXT, price REAL,
-      old_price REAL, image TEXT, seller TEXT, source TEXT, at TEXT, PRIMARY KEY(category,url,source));""")
+      old_price REAL, image TEXT, seller TEXT, source TEXT, at TEXT, PRIMARY KEY(category,url,source));
+    CREATE TABLE IF NOT EXISTS deals_seen(url TEXT, price REAL, at TEXT, PRIMARY KEY(url,price));""")
     for table, col, typ in [("tracks", "old_price", "REAL"), ("tracks", "low_stock", "INTEGER DEFAULT 0"),
                             ("search_results", "available", "INTEGER"), ("search_results", "old_price", "REAL"),
                             ("search_results", "seller", "TEXT")]:
@@ -159,25 +163,6 @@ def clean_url(url):
         if m:
             return f"https://www.amazon.sa/dp/{m.group(1)}"
     return urlunparse(p._replace(query="", fragment=""))
-
-
-SHORT_HOSTS = {"amzn.eu", "amzn.to", "a.co"}
-
-
-async def expand_url(url):
-    """فك روابط أمازون المختصرة بقراءة التحويل بس، من غير فتح صفحة المنتج."""
-    try:
-        async with httpx.AsyncClient(headers=UA, timeout=15) as cl:
-            for _ in range(5):
-                if urlparse(url).netloc.lower() not in SHORT_HOSTS:
-                    break
-                loc = (await cl.get(url)).headers.get("location")
-                if not loc:
-                    break
-                url = urljoin(url, loc)
-    except httpx.HTTPError:
-        pass
-    return url
 
 
 def buy_link(store, url):
@@ -521,7 +506,7 @@ async def category_deals(cat, force=False):
     else:
         if feed:
             deals += feed
-        noon_urls = [f"https://www.noon.com/saudi-ar/{noon_slug}/",
+            noon_urls = [f"https://www.noon.com/saudi-ar/{noon_slug}/",
                      f"https://www.noon.com/saudi-ar/search/?q={quote_plus(query)}"]
         got = []
         for su in noon_urls:  # صفحة القسم أولًا، والبحث احتياطًا لو لم تُقرأ
@@ -811,8 +796,9 @@ def card(store_name, state, t, old_price=None, target=None, channel=False):
     rows = [[InlineKeyboardButton(f"🛍️ شوفه على {store_name}", url=link)]]
     if channel:
         if BOT_USERNAME:  # تتبع العرض من القناة يفتح البوت على المنتج نفسه
-            rows.append([InlineKeyboardButton("👀 تتبع العرض",
-                          url=f"https://t.me/{BOT_USERNAME}?start=track_{t['id']}")])
+            if t.get("id"):
+                rows.append([InlineKeyboardButton("👀 تتبع العرض",
+                              url=f"https://t.me/{BOT_USERNAME}?start=track_{t['id']}")])
     elif t.get("id"):
         rows.append([InlineKeyboardButton("🎯 ضبط الهدف", callback_data=f"target:{t['id']}"),
                      InlineKeyboardButton("🛑 إيقاف التتبع", callback_data=f"stop:{t['id']}")])
@@ -1068,6 +1054,79 @@ def _is_owner(uid):
     return uid in (ADMIN_ID, int(owner) if owner and str(owner).isdigit() else 0)
 
 
+
+_deals_scan_lock = asyncio.Lock()
+
+async def scan_deals(bot, manual=False):
+    """فحص دوري للأقسام بنفس نظام بوت المعدات: مسح آلي كل DEALS_SCAN_HOURS،
+    كارت تيليجرام للجديد فقط (رابط+سعر لم يُرسل)، أول فحص خط أساس صامت،
+    سقف كروت لكل فحص، وخصم أدنى حتى لا تتحول القناة لدوشة.
+    المصدر: فيد نون الرسمي أولًا، ثم صفحة قسم نون بطلب واحد إن لم تكن مهدأة،
+    وأمازون وجرير احتياطًا — الحجب تهدئة لا تجاوز."""
+    if _deals_scan_lock.locked():
+        return {"busy": True}
+    async with _deals_scan_lock:
+        baseline = not _setting("deals_baseline_done")
+        found, blocked_all, per_store = [], [], {}
+        for cat in CATEGORIES:
+            try:
+                deals, at, blocked = await category_deals(cat, force=True)
+            except Exception:
+                deals, blocked = [], []
+            blocked_all += [b for b in blocked if b not in blocked_all]
+            for d in deals:
+                per_store[d["store"]] = per_store.get(d["store"], 0) + 1
+                if discount_pct(d["price"], d.get("old_price")) >= DEALS_MIN_DISCOUNT:
+                    found.append({**d, "category": cat})
+            await asyncio.sleep(1)  # إيقاع مهذب بين الأقسام
+        found.sort(key=lambda d: discount_pct(d["price"], d.get("old_price")), reverse=True)
+        now = datetime.now(timezone.utc).isoformat()
+        new_deals, seen_urls = [], set()
+        c = db()
+        for d in found:
+            if d["url"] in seen_urls:
+                continue
+            seen_urls.add(d["url"])
+            cur = c.execute("INSERT OR IGNORE INTO deals_seen VALUES(?,?,?)", (d["url"], d["price"], now))
+            if cur.rowcount:
+                new_deals.append(d)
+        c.commit(); c.close()
+        dest = OFFERS_CHANNEL if (DEALS_TO_CHANNEL and OFFERS_CHANNEL) else (ADMIN_ID or int(_setting("owner_id", "0") or 0))
+        sent = 0
+        # خط الأساس صامت في الفحص الدوري، واليدوي يعرض عينة للمالك كإثبات
+        to_send = new_deals[:DEALS_SCAN_CAP] if (manual or not baseline) else []
+        if dest:
+            for d in to_send:
+                label = CATEGORIES[d["category"]][0]
+                try:
+                    await send_card(bot, dest, d, f"🔥 عرض جديد — {label}", channel=True)
+                    sent += 1
+                except Exception:
+                    c = db(); c.execute("DELETE FROM deals_seen WHERE url=? AND price=?", (d["url"], d["price"]))
+                    c.commit(); c.close()  # فشل الإرسال لا يحبس العرض، يعاد في الفحص الجاي
+        if baseline:
+            _set_setting("deals_baseline_done", now)
+        result = {"found": len(found), "new": len(new_deals), "sent": sent,
+                  "blocked": blocked_all, "per_store": per_store, "baseline": baseline, "at": now}
+        _set_setting("deals_last_scan", now)
+        _set_setting("deals_last_result", json.dumps(result, ensure_ascii=False))
+        return result
+
+
+async def dealscan_cmd(u: Update, ctx):
+    if not _is_owner(u.effective_user.id):
+        await u.message.reply_text("الأمر ده للمالك. عروض الأقسام من /deals"); return
+    await u.message.reply_text("🔎 فحص أقسام شغال (نون فيد/قسم، أمازون، جرير احتياطًا)...")
+    r = await scan_deals(ctx.bot, manual=True)
+    if r.get("busy"):
+        await u.message.reply_text("في فحص شغال دلوقتي، استنى يخلص."); return
+    stores = " · ".join(f"{STORE_NAMES[k]}: {v}" for k, v in r["per_store"].items()) or "لا شيء مقروء"
+    await u.message.reply_text(
+        f"✅ خلص الفحص: عروض فوق {DEALS_MIN_DISCOUNT:.0f}% خصم: {r['found']} · جديد: {r['new']} · اتبعت كروت: {r['sent']}\n"
+        f"المقروء بالأقسام: {stores}\n"
+        f"المهدأ: {' و'.join(r['blocked']) if r['blocked'] else 'لا شيء'}"
+        + ("\nده أول فحص: خط أساس، والجديد بعده بس اللي هيوصلك." if r["baseline"] else ""))
+
 async def noon_cmd(u: Update, ctx):
     est_code = _setting("noon_coupon_code")
     bank = _setting("noon_bank_text")
@@ -1223,7 +1282,8 @@ async def status_cmd(u: Update, ctx):
         f"{'✅ ثابتة على Volume/مسار مضبوط' if db_is_persistent() else '⚠️ قد تضيع مع إعادة النشر: اربط Volume على /data في Railway'}\n"
         f"مستخدمون: {users} · تتبعات نشطة: {n}\n"
         f"المتاجر المهدأة: {'، '.join(cool) if cool else 'لا شيء'}\n"
-        f"فيد نون: {'مضبوط، ' + str(_setting('noon_feed_count', '0')) + ' منتجًا' if (NOON_FEED_URL or _setting('noon_feed_url')) else 'غير مضبوط (/noonfeed)'}")
+        f"فيد نون: {'مضبوط، ' + str(_setting('noon_feed_count', '0')) + ' منتجًا' if (NOON_FEED_URL or _setting('noon_feed_url')) else 'غير مضبوط (/noonfeed)'}\n"
+        f"فحص الأقسام الدوري: كل {DEALS_SCAN_HOURS} ساعات · آخر فحص: {(_setting('deals_last_scan') or 'لسه')[:16].replace('T', ' ')} · فحص فوري للمالك: /dealscan")
 
 
 async def on_link(u: Update, ctx):
@@ -1262,7 +1322,7 @@ async def on_link(u: Update, ctx):
             lines.append(f"• {name} | {r.get('variant','')} | {r['price']:,.0f} ريالًا | {r['title'][:70]}")
             kb.append([InlineKeyboardButton(f"👀 تابع {name} {r.get('variant','')} — {r['price']:,.0f} ريالًا", callback_data=f"pick:{rid}")])
         await u.message.reply_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(kb)); return
-    url = clean_url(await expand_url(m.group().rstrip(").,")))
+    url = clean_url(m.group().rstrip(").,"))
     st = store_of(url)
     if not st:
         await u.message.reply_text("المتجر ده مش مدعوم دلوقتي. المدعوم: نون وأمازون السعودية وجرير."); return
@@ -1427,10 +1487,6 @@ async def backup_db(ctx):
 
 
 async def post_init(app):
-    url = os.environ.get("WEBAPP_URL", "")  # رابط https العام للبوت
-    if url:
-        webapp.start(sys.modules[__name__])
-        await app.bot.set_chat_menu_button(menu_button=MenuButtonWebApp("العروض", WebAppInfo(url)))
     if not db_is_persistent():
         print("تحذير: قاعدة البيانات ليست على Volume ثابت، قد تضيع مع إعادة النشر. "
               "اربط Volume على /data في Railway أو اضبط DB_PATH.", flush=True)
@@ -1447,6 +1503,7 @@ def main():
     app = Application.builder().token(TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("deals", deals_cmd))
+    app.add_handler(CommandHandler("dealscan", dealscan_cmd))
     app.add_handler(CommandHandler("noon", noon_cmd))
     app.add_handler(CommandHandler("nooncoupon", nooncoupon_cmd))
     app.add_handler(CommandHandler("noonbank", noonbank_cmd))
@@ -1470,6 +1527,8 @@ def main():
         app.job_queue.run_repeating(lambda ctx: check_all(ctx.application, pro_only=True),
                                     interval=PRO_CHECK_MINUTES * 60, first=120)
         app.job_queue.run_repeating(backup_db, interval=24 * 3600, first=3600)
+        app.job_queue.run_repeating(lambda ctx: scan_deals(ctx.bot),
+                                    interval=DEALS_SCAN_HOURS * 3600, first=300)
     app.run_polling()
 
 
