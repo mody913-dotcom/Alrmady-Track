@@ -50,7 +50,7 @@ STORES = {"noon.com": ("noon", "نون السعودية"), "jarir.com": ("jarir"
 STORE_NAMES = {v[0]: v[1] for v in STORES.values()}
 # أقسام العروض: صفحة قسم نون إن وُجدت، وكلمة بحث احتياطية للمتجرين
 CATEGORIES = {
-    "electronics": ("📱 إلكترونيات وجوالات", "electronics-and-mobiles", "سماعات وشواحن وجوال"),
+    "electronics": ("📱 إلكترونيات وجوالات", "electronics-and-mobiles", "سماعات"),
     "home": ("🏠 منزل ومطبخ", "home-and-kitchen", "أجهزة منزلية ومطبخ"),
     "fashion": ("👕 أزياء", "fashion", "أحذية وملابس"),
     "beauty": ("💄 جمال وعطور", "beauty-and-health", "عطور وعناية"),
@@ -159,6 +159,25 @@ def clean_url(url):
         if m:
             return f"https://www.amazon.sa/dp/{m.group(1)}"
     return urlunparse(p._replace(query="", fragment=""))
+
+
+SHORT_HOSTS = {"amzn.eu", "amzn.to", "a.co"}
+
+
+async def expand_url(url):
+    """فك روابط أمازون المختصرة بقراءة التحويل بس، من غير فتح صفحة المنتج."""
+    try:
+        async with httpx.AsyncClient(headers=UA, timeout=15) as cl:
+            for _ in range(5):
+                if urlparse(url).netloc.lower() not in SHORT_HOSTS:
+                    break
+                loc = (await cl.get(url)).headers.get("location")
+                if not loc:
+                    break
+                url = urljoin(url, loc)
+    except httpx.HTTPError:
+        pass
+    return url
 
 
 def buy_link(store, url):
@@ -1243,7 +1262,7 @@ async def on_link(u: Update, ctx):
             lines.append(f"• {name} | {r.get('variant','')} | {r['price']:,.0f} ريالًا | {r['title'][:70]}")
             kb.append([InlineKeyboardButton(f"👀 تابع {name} {r.get('variant','')} — {r['price']:,.0f} ريالًا", callback_data=f"pick:{rid}")])
         await u.message.reply_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(kb)); return
-    url = clean_url(m.group().rstrip(").,"))
+    url = clean_url(await expand_url(m.group().rstrip(").,")))
     st = store_of(url)
     if not st:
         await u.message.reply_text("المتجر ده مش مدعوم دلوقتي. المدعوم: نون وأمازون السعودية وجرير."); return
